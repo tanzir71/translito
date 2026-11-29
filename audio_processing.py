@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import threading
 import time
 
 import numpy as np
@@ -16,11 +17,14 @@ class SpeechActivityDetector:
         from silero_vad import load_silero_vad
 
         self.model = load_silero_vad()
+        # Silero updates recurrent tensors on every call. Capture and cloud
+        # recovery may enter from different threads during a model handoff.
+        self._inference_lock = threading.RLock()
 
     def speech_probability(self, samples, sample_rate):
         import torch
         waveform = torch.from_numpy(np.asarray(samples, dtype=np.float32).copy())
-        with torch.inference_mode():
+        with self._inference_lock, torch.inference_mode():
             return float(self.model(waveform, int(sample_rate)).item())
 
     def contains_speech(self, samples, sample_rate):
@@ -34,7 +38,7 @@ class SpeechActivityDetector:
             return False
 
         waveform = torch.from_numpy(np.asarray(samples, dtype=np.float32).copy())
-        with torch.inference_mode():
+        with self._inference_lock, torch.inference_mode():
             segments = get_speech_timestamps(
                 waveform,
                 self.model,

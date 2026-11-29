@@ -47,6 +47,7 @@ class CostGuard:
         self.stream_sent_seconds = 0
         self.last_sent_capture = 0
         self.stopped = threading.Event()
+        self._stream_lock = threading.RLock()
 
     def _reserve(self, seconds):
         if self.paused:
@@ -64,15 +65,25 @@ class CostGuard:
                 self.emit("hint", "The monthly budget warning level has been reached.")
 
     def _send(self, audio, sample_rate):
+        # Serialize Stop/close with reservation, socket creation and upload.
+        # Inspection stays outside this lock so Stop need not wait for VAD.
+        with self._stream_lock:
+            self._send_locked(audio, sample_rate)
+
+    def _send_locked(self, audio, sample_rate):
         if self.stopped.is_set():
             return
         seconds = len(audio) / sample_rate
         self._reserve(seconds)  # Before socket creation, handshake or upload.
+        if self.stopped.is_set():
+            return
         if not self.active:
             self.provider.open_stream()
             self.active = True
             self.stream_seconds = self.stream_speech = self.extra = 0.0
             self.stream_sent_seconds = 0
+        if self.stopped.is_set():
+            return
         generation = getattr(self.provider, "generation", 1)
         self.sent_intervals.setdefault(generation, []).append((self.stream_sent_seconds,
             self.stream_sent_seconds + seconds, self.capture_origin + self.captured_seconds - seconds))
@@ -176,13 +187,14 @@ class CostGuard:
             return False
 
     def close(self):
-        try:
-            if self.active:
-                self.provider.close_stream()
-        finally:
-            self.active = False
-            self.ledger.settle_reserved_batch(self.reservations)  # Uncertain invoices retain their cost.
-            self.reservations.clear()
+        with self._stream_lock:
+            try:
+                if self.active:
+                    self.provider.close_stream()
+            finally:
+                self.active = False
+                self.ledger.settle_reserved_batch(self.reservations)  # Uncertain invoices retain their cost.
+                self.reservations.clear()
 
     def stop(self):
         self.stopped.set()

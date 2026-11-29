@@ -14,8 +14,8 @@ The script creates an isolated CPU-only build environment, runs PyInstaller, che
 
 Outputs:
 
-- Portable ZIP: `output\2.0.6\TranslitoPortable-2.0.6.zip`
-- Installer: `output\2.0.6\TranslitoSetup-2.0.6.exe`
+- Portable ZIP: `output\2.0.11\TranslitoPortable-2.0.11.zip`
+- Installer: `output\2.0.11\TranslitoSetup-2.0.11.exe`
 
 Pass `-BuildRoot <path>` to keep the virtual environment, PyInstaller files, and `output/` on another drive. Use a short path such as `D:\TranslitoBuild`; deeply nested Windows paths can exceed Inno Setup's file path limit.
 

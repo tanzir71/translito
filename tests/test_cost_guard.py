@@ -105,3 +105,31 @@ def test_stop_during_slow_inspection_does_not_send_or_reserve_late_audio(tmp_pat
     provider.open_stream.assert_not_called()
     provider.push_audio.assert_not_called()
     assert ledger.snapshot()['providers'] == {}
+
+
+def test_stop_during_reservation_cannot_reopen_a_closed_stream(tmp_path, monkeypatch):
+    import threading
+    instance, provider, ledger = guard(tmp_path, "open_stream", [GateDecision(.99, "es")])
+    entered, release = threading.Event(), threading.Event()
+    reserve = instance._reserve
+    def delayed_reservation(seconds):
+        entered.set()
+        assert release.wait(3)
+        reserve(seconds)
+    monkeypatch.setattr(instance, "_reserve", delayed_reservation)
+    feeding = threading.Thread(target=lambda: instance.feed(np.ones(16000, np.float32)))
+    stopping = threading.Thread(target=instance.stop)
+    feeding.start()
+    try:
+        assert entered.wait(1)
+        stopping.start()
+        assert instance.stopped.wait(1)
+    finally:
+        release.set()
+        feeding.join(3)
+        if stopping.ident is not None:
+            stopping.join(3)
+    assert not feeding.is_alive() and not stopping.is_alive()
+    assert not instance.active and not instance.reservations
+    provider.open_stream.assert_not_called()
+    provider.push_audio.assert_not_called()

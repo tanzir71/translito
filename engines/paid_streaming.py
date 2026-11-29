@@ -110,9 +110,15 @@ class PaidStreamingInterpreter:
             with self._callback_lock:
                 if session == self._session_generation:
                     self._update(raw, generation)
+        connected = threading.Event()
+        def on_connected():
+            if not connected.is_set():
+                connected.set()
+                emit("connected", None)
+        def on_error(failure):
+            emit("stream_error" if isinstance(failure, dict) else "fallback", failure)
         self.worker = self.worker_factory(self.protocol, self.credentials,
-            update,
-            lambda message: emit("fallback", message), authorize=self.authorized_key)
+            update, on_error, authorize=self.authorized_key, on_connected=on_connected)
         from app_config import read_config
         config = read_config()
         self.guard = CostGuard(self.worker, ledger=self.ledger, rate=self.rate,

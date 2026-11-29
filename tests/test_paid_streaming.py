@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 import json
+import queue
 from types import SimpleNamespace
 
 import numpy as np
@@ -115,6 +116,123 @@ def test_transport_auth_failure_is_sanitized_and_explained():
     stream.run_session = rejected
     stream._run(None, {}, 1)
     assert errors == ["The provider key was rejected. Continuing on this PC."]
+    stream.closing.add(1)
+    stream._run(None, {}, 1)
+    assert errors[-1] == "The provider key was rejected. Continuing on this PC."
+    assert len(errors) == 2
+
+
+def test_transport_network_failure_requests_reconnection_without_echoing_private_error():
+    errors = []
+    stream = SocketStream(SimpleNamespace(name="soniox"), None, None, errors.append)
+    async def interrupted(*args):
+        raise OSError("private key and meeting text")
+    stream.run_session = interrupted
+    stream._run(None, {}, 1)
+    assert errors == [{"message": "The cloud connection was interrupted.", "retryable": True}]
+    stream.closing.add(1)
+    stream._run(None, {}, 1)
+    assert len(errors) == 1  # Intentional idle/Stop closure is not an outage.
+
+
+def test_healthy_stream_survives_more_than_two_minutes_of_wall_clock():
+    updates, connections = [], []
+    @asynccontextmanager
+    async def connector(protocol, headers):
+        loop = asyncio.get_running_loop()
+        real_time, offset = loop.time, [0]
+        loop.time = lambda: real_time() + offset[0]
+        finishing = asyncio.Event()
+        class Socket:
+            async def send(self, value):
+                if value == "":
+                    finishing.set()
+                if isinstance(value, str) and value:
+                    offset[0] = 121
+                    # Allow expired timer callbacks to run, just as they would
+                    # during a meeting with sparse gated speech.
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+            async def recv(self):
+                await finishing.wait()
+                return json.dumps({"tokens": [], "finished": True})
+        try:
+            yield Socket()
+        finally:
+            loop.time = real_time
+    stream = SocketStream(SonioxProtocol(), None, lambda u, g: updates.append(u), None,
+                          connector=connector, on_connected=lambda: connections.append(True))
+    work = queue.Queue()
+    work.put(("close", None))
+    asyncio.run(stream.run_session(work, {}, 1))
+    assert connections == [True] and updates[-1].done
+
+
+def test_stream_that_never_returns_its_first_response_times_out():
+    @asynccontextmanager
+    async def connector(protocol, headers):
+        loop = asyncio.get_running_loop()
+        real_time, offset = loop.time, [0]
+        loop.time = lambda: real_time() + offset[0]
+        class Socket:
+            async def send(self, value):
+                pass
+            async def recv(self):
+                offset[0] = 11
+                await asyncio.Event().wait()
+        try:
+            yield Socket()
+        finally:
+            loop.time = real_time
+    stream = SocketStream(SonioxProtocol(), None, None, None, connector=connector)
+    with pytest.raises(TimeoutError):
+        asyncio.run(stream.run_session(queue.Queue(), {}, 1))
+
+
+@pytest.mark.parametrize("action", ["local", "stop"])
+def test_reconnecting_buffer_cannot_bypass_a_budget_reduced_during_outage(tmp_path, action):
+    import threading
+    from unittest.mock import Mock
+    from engines.conversation_pipeline import ConversationPipeline
+    from engines.live_pipeline import LiveConversationPipeline
+    from engines.router import FixedPair
+    preference = ProviderSettings(enabled=True, monthly_cap=Decimal(5), account_kind="paid")
+    preference = replace(preference, tested_signature=credential_signature("soniox", "fake-key", preference))
+    workers = []
+    def worker(protocol, credentials, update, error, **kwargs):
+        item = SimpleNamespace(name="soniox", generation=0, error=error,
+                               close_stream=Mock(), push_audio=Mock(return_value=True))
+        def opened():
+            item.generation += 1
+            kwargs["on_connected"]()
+        item.open_stream = Mock(side_effect=opened)
+        workers.append(item)
+        return item
+    ledger = UsageLedger(tmp_path / "usage.json")
+    engine = PaidStreamingInterpreter(SimpleNamespace(get=lambda _: "fake-key"), preference,
+        settings=EngineSettings(monthly_cap=Decimal(5), fallback_on_budget=action), ledger=ledger,
+        inspect_audio=lambda *a: GateDecision(.9, "es"), worker_factory=worker)
+    engine.local_fallback_ready = lambda: False
+    stop, clock = threading.Event(), [0]
+    fallback = ConversationPipeline(Mock(), Mock(), FixedPair("es", "en"),
+                                    emit=lambda *a: None, transcripts=[], stop_event=stop)
+    pipeline = LiveConversationPipeline(fallback, engine, clock=lambda: clock[0])
+    pipeline.start()
+    audio = np.full(16000, .2, np.float32)
+    pipeline.push_capture(audio, 16000)
+    pipeline.poll()
+    spent = ledger.snapshot()["providers"]["soniox"]["estimated_usd"]
+    workers[0].error({"message": "Interrupted", "retryable": True})
+    pipeline.poll()
+    pipeline.push_capture(audio, 16000)
+    engine.settings = replace(engine.settings, monthly_cap=Decimal(0))
+    clock[0] = 1
+    pipeline.poll()
+    pipeline.poll()
+    assert stop.is_set()
+    workers[1].open_stream.assert_not_called()
+    workers[1].push_audio.assert_not_called()
+    assert ledger.snapshot()["providers"]["soniox"]["estimated_usd"] == spent
 
 
 @pytest.mark.parametrize("provider", ["elevenlabs", "speechmatics"])

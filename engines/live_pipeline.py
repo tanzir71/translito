@@ -19,6 +19,10 @@ from engines.router import route_utterance
 
 
 _TERMINAL = re.compile(r"[.!?؟。][\s\"'”’»)]*$")
+_RECONNECT_SECONDS = 15
+_RECONNECT_ATTEMPTS = 3
+_TRANSLATION_WARNING_SECONDS = 8
+_TRANSLATION_TIMEOUT_SECONDS = 20
 
 
 def _offset(value):
@@ -41,12 +45,15 @@ class LiveConversationPipeline:
         self.last_output_row = None
         self.latest_input_row, self.orphan_target = None, []
         self.sample_count, self.transport_base, self.confirmed_end = 0, 0, 0
-        self.capture_lock = threading.Lock()
+        self.capture_lock = threading.RLock()
         self.capture_origin = None
         self.played_chunks = set()
         self.epoch, self.retry_at, self.retry_count = 0, None, 0
         self._router_privacy = []
         self.recovering = False
+        self.reconnect_at = self.reconnect_deadline = None
+        self.reconnect_attempts = 0
+        self.reconnect_audio, self.reconnect_samples = deque(), 0
 
     def start(self):
         self.started = True
@@ -56,7 +63,8 @@ class LiveConversationPipeline:
         try:
             pair = ((self.conversation.source,self.conversation.target) if hasattr(self.conversation,"source") else ("en",self.conversation.other_language))
             self.interpreter.start(pair, target, False,
-                                   lambda kind, data=None: self.events.put((kind, data)) if epoch == self.epoch else None)
+                lambda kind, data=None: self.events.put((kind, data, epoch))
+                if epoch == self.epoch or (kind == "budget" and self.reconnect_deadline is not None) else None)
         except Exception:
             self.live = False
             self.emit("hint", "Live Translate is not configured or its tested key changed. Continuing with the Free profile.")
@@ -73,11 +81,21 @@ class LiveConversationPipeline:
         if self.noise_gate and audio.size and float(np.sqrt(np.mean(audio ** 2))) < self.noise_gate:
             audio = np.zeros_like(audio)
         with self.capture_lock:
+            if self.stop_event.is_set() or not self.live:
+                return
             if self.capture_origin is None:
                 self.capture_origin = self.clock() - len(audio) / 16000
             self.sample_count += len(audio)
-        if not self.interpreter.push_audio(audio):
-            self.events.put(("fallback", "Live Translate stopped accepting audio. Continuing with the Free profile."))
+            if self.reconnect_at is not None:
+                # Keep fresh capture local during backoff. Replays still pass
+                # through the new session's speech and spending gates.
+                available = max(0, _RECONNECT_SECONDS * 16000 - self.reconnect_samples)
+                if available:
+                    self.reconnect_audio.append(audio[:available].copy())
+                    self.reconnect_samples += min(len(audio), available)
+                return
+            if not self.interpreter.push_audio(audio):
+                self.events.put(("fallback", "Live Translate stopped accepting audio. Continuing with the Free profile."))
 
     def mark_chunk(self, chunk):
         with self.capture_lock:
@@ -239,6 +257,8 @@ class LiveConversationPipeline:
         entry["mt_called"] = True
         state["updated"] = self.clock()
         self.audio_row = state
+        if state.pop("waiting_hint", False):
+            self.emit("status", "listening")
         self.emit("target", entry["translated_text"])
         self.emit("english", entry["translated_text"])
         self.emit("transcript_update", entry.copy())
@@ -334,13 +354,19 @@ class LiveConversationPipeline:
     def _fallback(self, message):
         if not self.live:
             return
-        self.live = False
-        self.epoch += 1
-        self.interpreter.stop(timeout=0)
+        with self.capture_lock:
+            self.live = False
+            self.epoch += 1
+            self.interpreter.stop(timeout=0)
+            self.reconnect_at = self.reconnect_deadline = None
+            self.reconnect_audio.clear()
+            self.reconnect_samples = 0
         if self.player:
             self.player.reset_stream()
         self.emit("hint", message)
-        reason = "key rejected" if "key" in message.lower() and "reject" in message.lower() else "budget used up" if "budget" in message.lower() else "couldn't be reached"
+        reason = ("key rejected" if "key" in message.lower() else
+                  "budget used up" if "budget" in message.lower() else
+                  "provider quota reached" if "quota" in message.lower() else "couldn't be reached")
         self.retry_count += 1
         self.retry_at = self.clock() + min(300, 60 * 2 ** min(self.retry_count - 1, 3)) if reason == "couldn't be reached" else None
         if not self._router_privacy:
@@ -374,9 +400,64 @@ class LiveConversationPipeline:
                 self.fallback.speech_player = None
             try:
                 self.fallback.feed(chunk)
+            except Exception:
+                # Recovery is also called by the idle poll, outside the audio
+                # worker's per-chunk error handler. Keep the UI alive if local
+                # model loading fails and retain the existing transcript.
+                self.retry_at = None
+                self.retained.clear()
+                self.emit("setup_required", {"action": "models", "message":
+                    "The local backup could not start. Check Models or reconnect cloud to continue."})
+                self.stop_event.set()
             finally:
                 self.fallback.speech_player = player
         self.played_chunks.clear()
+
+    def _connection_failed(self, failure):
+        if not self.live:
+            return
+        if not failure.get("retryable"):
+            self._fallback(failure["message"])
+            return
+        with self.capture_lock:
+            self.epoch += 1
+            self.interpreter.stop(timeout=0)
+            if self.reconnect_deadline is None:
+                self.reconnect_deadline = self.clock() + _RECONNECT_SECONDS
+                self.reconnect_attempts = 0
+                self.emit("hint", "Cloud connection interrupted. Retrying for up to 15 seconds before using this PC.")
+            self.reconnect_at = self.clock() + 2 ** self.reconnect_attempts
+        self.emit("status", "Reconnecting…")
+
+    def _retry_connection(self):
+        if self.reconnect_deadline is None:
+            return
+        now = self.clock()
+        if now >= self.reconnect_deadline:
+            self._fallback("Cloud could not reconnect after 15 seconds. Continuing on this PC.")
+            return
+        if (self.reconnect_at is None or now < self.reconnect_at
+                or self.reconnect_attempts >= _RECONNECT_ATTEMPTS):
+            return
+        with self.capture_lock:
+            if self.stop_event.is_set():
+                return
+            self.reconnect_attempts += 1
+            self.transport_base = (self.sample_count - self.reconnect_samples) / 16000
+            self.start()
+            if not self.live:
+                # Startup authorization changed while reconnecting. Use the
+                # normal readiness/fallback path instead of an unguarded feed.
+                self.live = True
+                self._fallback("The tested cloud key is unavailable. Continuing on this PC.")
+                return
+            self.reconnect_at = None
+            while self.reconnect_audio and not self.stop_event.is_set():
+                audio = self.reconnect_audio.popleft()
+                self.reconnect_samples -= len(audio)
+                if not self.interpreter.push_audio(audio):
+                    self.events.put(("fallback", "Cloud stopped accepting audio. Continuing on this PC."))
+                    break
 
     def _recover_at_boundary(self, chunk):
         """Only new speech can retry cloud; local audio is never uploaded later."""
@@ -432,9 +513,18 @@ class LiveConversationPipeline:
             self.emit("budget",data)
             if data.get("action") == "stop":
                 self.stop_event.set()
+            else:
+                self._fallback("Monthly budget reached. Continuing on this PC.")
         elif kind in {"gap", "hint"}:
             self.emit(kind, data)
         elif kind == "connected":
+            reconnected = self.reconnect_deadline is not None
+            self.reconnect_at = self.reconnect_deadline = None
+            self.reconnect_attempts = 0
+            self.retry_count = 0
+            if reconnected:
+                self.emit("hint", "Cloud reconnected. Continuing with your selected engine.")
+                data = {"resumed": False, "offset_s": self.transport_base}
             if data and not data.get("resumed"):
                 self.transport_base = data.get("offset_s", 0)
                 for state in self.pending:
@@ -469,6 +559,21 @@ class LiveConversationPipeline:
             self.audio_row = None
         elif kind == "fallback":
             self._fallback(data)
+        elif kind == "stream_error":
+            self._connection_failed(data)
+
+    def _drain_events(self, *, text_only=False):
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                return
+            kind, data = event[:2]
+            # A budget decision still applies if its stream failed just before
+            # it was delivered. Other stale callbacks cannot end a new retry.
+            if len(event) == 3 and event[2] != self.epoch and kind != "budget":
+                continue
+            self._handle(kind, data, text_only=text_only)
 
     def poll(self):
         if self.stop_event.is_set():
@@ -476,21 +581,30 @@ class LiveConversationPipeline:
         if not self.live:
             self.fallback.poll()
             return
-        while not self.events.empty():
-            self._handle(*self.events.get_nowait())
+        self._drain_events()
+        if self.stop_event.is_set():
+            return
+        self._retry_connection()
         if not self.live:
             for state in self.pending:
                 if state["entry"]["translation_pending"]:
                     self._commit(state, interrupted=True)
             self.fallback.poll()
             return
+        if self.reconnect_deadline is not None:
+            return
         now = self.clock()
         for state in self.pending:
             if not state["target_done"] and now - state["updated"] >= 1.2:
                 if self._route(state).translate and not state["entry"]["translated_text"]:
-                    if now - state["updated"] >= 8:
-                        self._fallback("Live Translate returned no target text. Continuing with the Free profile.")
+                    waiting = now - state["updated"]
+                    if waiting >= _TRANSLATION_TIMEOUT_SECONDS:
+                        self._fallback("Cloud returned no translation for 20 seconds. Continuing on this PC.")
                         break
+                    if waiting >= _TRANSLATION_WARNING_SECONDS and not state.get("waiting_hint"):
+                        state["waiting_hint"] = True
+                        self.emit("status", "Waiting for translation…")
+                        self.emit("hint", "Cloud translation is taking longer. Keeping your selected engine while waiting for the result.")
                     continue
                 state["source_done"] = state["target_done"] = True
                 self._commit(state)
@@ -512,13 +626,15 @@ class LiveConversationPipeline:
     def cancel(self):
         self.interpreter.stop(timeout=.2)
         # Keep text already produced before Stop; never play queued audio here.
-        while not self.events.empty():
-            self._handle(*self.events.get_nowait(), text_only=True)
+        self._drain_events(text_only=True)
         for state in self.pending:
             if state["entry"]["translation_pending"]:
                 self._commit(state, cancelled=True)
         self.fallback.cancel()
         self.retained.clear()
+        self.reconnect_audio.clear()
+        self.reconnect_samples = 0
+        self.reconnect_at = self.reconnect_deadline = None
         self.played_chunks.clear()
         self.pending.clear()
         self.orphan_target.clear()

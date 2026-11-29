@@ -131,6 +131,41 @@ def test_voice_activity_detector_rejects_non_speech_audio():
     assert not detector.contains_speech(noise.astype(np.float32), sample_rate)
 
 
+def test_voice_activity_state_is_not_mutated_concurrently_during_handoff(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    import silero_vad
+    entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
+    overlapped = threading.Event()
+    calls = []
+    def model(*args):
+        calls.append(threading.get_ident())
+        if len(calls) > 1:
+            overlapped.set()
+        entered.set()
+        assert release.wait(3)
+        return SimpleNamespace(item=lambda: .5)
+    monkeypatch.setattr(silero_vad, "load_silero_vad", lambda: model)
+    detector = SpeechActivityDetector()
+    audio = np.full(512, .1, np.float32)
+    def recover():
+        attempted.set()
+        return detector.speech_probability(audio, 16000)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(detector.speech_probability, audio, 16000)
+        try:
+            assert entered.wait(2)
+            second = pool.submit(recover)
+            assert attempted.wait(2)
+            assert not overlapped.wait(.1)
+            assert not second.done() and len(calls) == 1
+        finally:
+            release.set()
+        assert first.result(3) == second.result(3) == .5
+    assert len(calls) == 2
+
+
 def test_digital_silence_reports_digital_silence_not_noise_gate():
     sample_rate = 16000
     processor = AudioChunkProcessor(

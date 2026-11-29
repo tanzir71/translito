@@ -187,12 +187,151 @@ def test_no_target_timeout_recovers_unconfirmed_audio_then_processes_new_chunks_
     item.pipeline.poll()
     item.clock[0] = 8.1
     item.pipeline.poll()
+    assert item.pipeline.live
+    item.recognizer.transcribe.assert_not_called()
+    assert ("status", "Waiting for translation…") in item.events
+    item.clock[0] = 20.1
+    item.pipeline.poll()
     assert not item.pipeline.live
     item.recognizer.transcribe.assert_called_once()
     assert item.recognizer.transcribe.call_args.args[0] is original.samples
     item.pipeline.feed(chunk())
     assert item.recognizer.transcribe.call_count == 2
     assert any(kind == "hint" and "overlapping" in data for kind, data in item.events)
+
+
+def test_delayed_translation_arrives_during_grace_without_switching_models():
+    item = setup()
+    item.event("input_transcription", text="مرحبا.", language="ar", finished=True)
+    item.pipeline.poll()
+    item.clock[0] = 9
+    item.pipeline.poll()
+    item.clock[0] = 12
+    item.event("output_transcription", text="Hello.", finished=True)
+    item.pipeline.poll()
+    item.clock[0] = 30
+    item.pipeline.poll()
+    assert item.pipeline.live and item.transcripts[0]["translated_text"] == "Hello."
+    item.recognizer.transcribe.assert_not_called()
+    assert [data for kind, data in item.events if kind == "status"][-1] == "listening"
+
+
+def disconnect(item):
+    item.pipeline.events.put(("stream_error", {"message": "Connection interrupted.", "retryable": True}))
+    item.pipeline.poll()
+
+
+def test_transient_disconnect_retries_cloud_and_buffers_capture_without_loading_local():
+    item = setup()
+    old_callback = item.interpreter.start.call_args.args[-1]
+    disconnect(item)
+    item.pipeline.feed(chunk())
+    item.pipeline.push_capture(chunk().samples, 16000)
+    assert item.pipeline.live and ("status", "Reconnecting…") in item.events
+    item.recognizer.transcribe.assert_not_called()
+    item.interpreter.push_audio.assert_not_called()
+    item.clock[0] = 1
+    item.pipeline.poll()
+    assert item.interpreter.start.call_count == 2
+    np.testing.assert_array_equal(item.interpreter.push_audio.call_args.args[0], chunk().samples)
+    old_callback("fallback", "Stale connection failure")
+    item.event("connected")
+    item.pipeline.poll()
+    assert item.pipeline.live and item.pipeline.reconnect_deadline is None
+    assert not item.pipeline.reconnect_audio and item.pipeline.reconnect_samples == 0
+    assert not any(kind == "engine_fallback" for kind, data in item.events)
+    item.recognizer.transcribe.assert_not_called()
+    disconnect(item)
+    assert item.pipeline.reconnect_at == 2  # A later outage starts a fresh backoff.
+
+
+def test_repeated_connection_failures_wait_for_deadline_then_recover_audio_once():
+    item = setup()
+    item.pipeline.feed(chunk())
+    disconnect(item)
+    for now in (1, 3, 7):
+        item.clock[0] = now
+        item.pipeline.poll()
+        disconnect(item)
+        assert item.pipeline.live
+        item.recognizer.transcribe.assert_not_called()
+    assert item.interpreter.start.call_count == 4
+    item.clock[0] = 14.9
+    item.pipeline.poll()
+    assert item.pipeline.live
+    item.clock[0] = 15
+    item.pipeline.poll()
+    assert not item.pipeline.live
+    item.recognizer.transcribe.assert_called_once()
+    assert len([kind for kind, data in item.events if kind == "engine_fallback"]) == 1
+
+
+def test_reconnect_capture_buffer_is_bounded_and_stop_cancels_retry():
+    item = setup()
+    disconnect(item)
+    for _ in range(20):
+        item.pipeline.push_capture(chunk().samples, 16000)
+    assert item.pipeline.reconnect_samples == 15 * 16000
+    item.stop.set()
+    item.pipeline.cancel()
+    item.clock[0] = 30
+    item.pipeline.poll()
+    assert item.interpreter.start.call_count == 1 and not item.pipeline.reconnect_audio
+    item.recognizer.transcribe.assert_not_called()
+
+
+def test_missing_local_backup_stops_cleanly_only_after_reconnect_grace():
+    item = setup()
+    item.interpreter.local_fallback_ready = lambda: False
+    disconnect(item)
+    assert not item.stop.is_set()
+    item.clock[0] = 15
+    item.pipeline.poll()
+    assert item.stop.is_set()
+    assert any(kind == "setup_required" for kind, data in item.events)
+    item.recognizer.transcribe.assert_not_called()
+
+
+def test_local_model_load_error_during_idle_fallback_keeps_transcript_and_stops_cleanly():
+    item = setup()
+    item.pipeline.feed(chunk())
+    item.event("input_transcription", text="مرحبا.", language="ar", finished=True)
+    item.pipeline.poll()
+    item.recognizer.transcribe.side_effect = RuntimeError("Local model unavailable")
+    item.clock[0] = 21
+    item.pipeline.poll()
+    assert item.stop.is_set() and item.transcripts[0]["source_text"] == "مرحبا."
+    assert any(kind == "setup_required" for kind, data in item.events)
+
+
+def test_provider_quota_does_not_reconnect_automatically():
+    item = setup()
+    item.pipeline.events.put(("fallback", "The provider quota was reached. Continuing on this PC."))
+    item.pipeline.poll()
+    assert not item.pipeline.live and item.pipeline.retry_at is None
+
+
+@pytest.mark.parametrize("action", ["local", "stop"])
+def test_budget_decision_queued_with_connection_failure_takes_effect_immediately(action):
+    item = setup()
+    callback = item.interpreter.start.call_args.args[-1]
+    callback("stream_error", {"message": "Interrupted", "retryable": True})
+    callback("connected", None)  # This queued response belongs to the failed stream.
+    callback("budget", {"action": action})
+    item.pipeline.poll()
+    assert item.stop.is_set() if action == "stop" else not item.pipeline.live
+    item.clock[0] = 1
+    item.pipeline.poll()
+    assert item.interpreter.start.call_count == 1
+
+
+def test_budget_stop_changed_during_backoff_does_not_wait_for_another_attempt():
+    item = setup()
+    callback = item.interpreter.start.call_args.args[-1]
+    disconnect(item)
+    callback("budget", {"action": "stop"})
+    item.pipeline.poll()
+    assert item.stop.is_set() and item.interpreter.start.call_count == 1
 
 
 def test_source_offsets_prune_confirmed_chunks_and_stop_preserves_only_queued_text():
